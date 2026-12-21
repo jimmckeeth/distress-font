@@ -1,0 +1,5 @@
+fonttools[woff]>=4.46
+numpy
+pillow
+# Pure-Python port of potrace, so no system package is needed
+potracer>=0.0.4

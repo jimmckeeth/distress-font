@@ -1,0 +1,41 @@
+# Settings for distress.py. Copy this file, change what you like, and run:
+#   .venv/bin/python distress.py --config my-font.toml
+# Every line is optional, and options on the command line win over this file.
+# Paths are relative to this file.
+
+# Start from a Google font, which is downloaded the first time:
+google = "Cascadia Code"
+# style = "Bold Italic" # for Google fonts and variable fonts (default: Regular)
+# google_commit = "main" # use the latest fonts, not the version Distress was tested with
+# Or start from a file, in place of google:
+# font = "fonts/Cascadia_Code/CascadiaCode-Regular.ttf"
+
+name = "Distress"       # family name of the new font
+prefix = false          # true = "Distress Cascadia Code"; check the licence before sharing
+# out = "out"           # output folder
+
+# What to include: "all", or the characters themselves, such as "ABC123"
+glyphs = "ascii"
+# Or use subsets in place of glyphs: upper, lower, letters, digits,
+# punctuation, ascii, latin, greek, cyrillic
+# subsets = ["letters", "digits"]
+
+variants = 4            # versions of each glyph
+seed = 1                # change for a different random pattern
+
+# The effect
+spread = 35             # roughness, 0 to 60
+blur = 3.5              # smoothing
+threshold = 0.73        # boldness, 0 to 1
+
+# How much the versions of a glyph differ.
+# 0 = only the random roughness, 1 = normal, 2 = twice as much
+variation = 1.0
+# The most a version can change when variation is 1:
+rotate = 1.2            # degrees
+shift_x = 8             # sideways, in 1/1000 em
+shift_y = 12            # up and down, in 1/1000 em
+weight = 0.05           # added to or taken from threshold
+
+# jobs = 8              # parallel processes (default: one per CPU core)
+keep_images = false     # save the image of every version
