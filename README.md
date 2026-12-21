@@ -18,7 +18,7 @@ The results go in `out/CascadiaCode-Regular/`:
 
 * `Distress-Regular.ttf` and `.woff2`
 * `Distress-Regular.png`, showing the original glyphs above each version. Large fonts continue in `-2.png`, `-3.png` and so on
-* the source font's licence
+* the source font's license
 
 ## Choosing a font
 
@@ -28,7 +28,7 @@ distress.py path/to/font.ttf
 distress.py path/to/variable-font.ttf --style Light
 ```
 
-`--google` takes any family on [Google Fonts](https://fonts.google.com). The font and its licence are kept in `fonts/google/`, so it is only downloaded once. The version is pinned so that builds stay repeatable; `--google-commit main` gets the latest.
+`--google` takes any family on [Google Fonts](https://fonts.google.com). The font and its license are kept in `fonts/google/`, so it is only downloaded once. The version is pinned so that builds stay repeatable; `--google-commit main` gets the latest.
 
 `--style` picks a weight, from Thin to Black, with or without Italic. Any other axes of a variable font stay at their defaults.
 
@@ -41,7 +41,7 @@ distress.py path/to/variable-font.ttf --style Light
 | `--prefix` | Distress Cascadia Code |
 | `--name Worn --prefix` | Worn Cascadia Code |
 
-Many licences reserve the original name. `--prefix` prints a note when it finds that, because such a font is fine for your own use but shouldn't be shared under that name.
+Many licenses reserve the original name. `--prefix` prints a note when it finds that, because such a font is fine for your own use but shouldn't be shared under that name.
 
 ## Choosing glyphs
 
@@ -53,6 +53,28 @@ distress.py FONT --letters --digits
 ```
 
 The subsets are `--upper`, `--lower`, `--letters`, `--digits`, `--punctuation`, `--ascii`, `--latin`, `--greek` and `--cyrillic`. They can be combined with each other and with `--glyphs`.
+
+## Tuning the look
+
+Preview a few glyphs instead of building the font each time:
+
+```sh
+cp distress.example.toml my-font.toml
+distress.py --config my-font.toml --watch
+```
+
+Open `out/preview/preview.png` in a viewer that reloads changed files, then edit `my-font.toml`. The preview updates each time you save, usually in under a second on a 6-core machine. The terminal says when an update starts and finishes. The settings are written below the glyphs.
+
+| Key | Action |
+| --- | --- |
+| S | Save a snapshot: the preview and its settings, as `out/preview/DATE_TIME.png` and `.toml` |
+| Q | Quit |
+
+Use a snapshot's `.toml` with `--config` to go back to it or to build the font.
+
+Changes to `threshold`, `variation`, `rotate`, `shift_x`, `shift_y` and `weight` are the fastest, because they reuse the roughened images.
+
+`--preview` draws the picture once and stops. Both use nine glyphs unless you choose others, such as `--preview "Qg&"`; the `glyphs` and subset settings are ignored. When it looks right, run the same command without `--watch` or `--preview` to build the font.
 
 ## Settings
 
@@ -83,6 +105,6 @@ The source's glyph widths and line spacing are kept.
 * Box-drawing, block and Powerline symbols are copied unchanged, because rough edges would leave gaps between them.
 * The rotation needs an application with contextual alternates (`calt`) turned on.
 
-## Licences
+## Licenses
 
-The result is a modified version of the source font, so the source's licence applies. Check its naming rules before sharing: most open font licences don't let a modified version use the original name.
+The result is a modified version of the source font, so the source's license applies. Check its naming rules before sharing: most open font licenses don't let a modified version use the original name.

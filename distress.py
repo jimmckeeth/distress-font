@@ -9,21 +9,32 @@ The font rotates through the versions with the OpenType `calt` feature.
 Every option can also be set in a TOML file: see distress.example.toml.
 """
 import argparse
+import contextlib
 import ctypes
 import hashlib
+import io
+import json
 import math
 import os
 import re
+import select
 import shutil
+import signal
 import string
 import sys
 import tempfile
+import termios
+import time
 import tomllib
+import tty
 import unicodedata
 from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from xml.sax.saxutils import quoteattr
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # numpy starts faster, and has nothing to share out
 
 import numpy as np
 import potrace
@@ -121,7 +132,7 @@ class Gegl:
         self.gegl.gegl_init(None, None)
 
     def run(self, path, size, operations):
-        """Apply [(operation, parameters)] to a PNG. Return True where the result is black."""
+        """Apply [(operation, parameters)] to a PNG. Return the brightness of each pixel, from 0 to 1."""
         width, height = size
         nodes = []
         for name, params in [("gegl:png-load", {"path": path}), *operations]:
@@ -130,23 +141,25 @@ class Gegl:
         graph = self.gegl.gegl_node_new_from_xml(f"<gegl>{''.join(nodes)}</gegl>".encode(), b"/")
         if not graph:
             raise RuntimeError("GEGL rejected the effect")
-        pixels = np.zeros((height, width, 4), np.uint8)
+        pixels = np.zeros((height, width), np.float32)
         self.gegl.gegl_node_blit(graph, 1.0, ctypes.byref(Rectangle(0, 0, width, height)),
-                                 self.babl.babl_format(b"R'G'B'A u8"), pixels.ctypes.data, width * 4, 0)
+                                 self.babl.babl_format(b"Y' float"), pixels.ctypes.data, width * 4, 0)
         self.gobject.g_object_unref(graph)
-        if not pixels[0, 0].all():  # the corner is always opaque white
+        if pixels[0, 0] < 0.99:  # the corner is always white
             raise RuntimeError("GEGL returned an unusable image")
-        return (pixels[..., 0] < 128) & (pixels[..., 3] > 127)
+        return pixels
 
 
-def rough(path, size, seed, spread, blur, threshold):
-    """TT2020 Style D's effect: scatter the pixels twice, blur, then threshold."""
+def soften(path, size, seed, spread, blur):
+    """The slow part of TT2020 Style D's effect: scatter the pixels twice, then blur.
+
+    A threshold finishes it. That is done separately so that previews can
+    change the threshold without repeating this.
+    """
     scatter = ("gegl:noise-spread", {"amount-x": spread, "amount-y": spread, "seed": seed})
     return gegl.run(path, size, [
         scatter, scatter,
         ("gegl:gaussian-blur", {"std-dev-x": blur, "std-dev-y": blur}),
-        # high: GEGL also blackens anything above it, and rounding can put white just over 1.0
-        ("gegl:threshold", {"value": threshold, "high": 2}),
     ])
 
 
@@ -225,32 +238,53 @@ def trace(bitmap, origin, upem, change):
     return outline
 
 
-def start_worker(opts):
-    global gegl, face
+def start_worker(ignore_interrupt=False):
+    global gegl
+    if ignore_interrupt:  # Ctrl+C reaches every process, but only the main one should act on it
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
     gegl = Gegl()
-    face = ImageFont.truetype(opts.drawing, PX_PER_EM, layout_engine=ImageFont.Layout.BASIC)
+
+
+@lru_cache(maxsize=4)
+def load_face(path, size=PX_PER_EM):
+    return ImageFont.truetype(path, size, layout_engine=ImageFont.Layout.BASIC)
+
+
+def ink_of(image):
+    return (np.array(image.convert("L")) < 128).sum()
+
+
+def make_versions(opts, glyph, source_ink, get_soft):
+    """Return [(bitmap, how it varies, ink compared with the source)], and how much the effect was reduced.
+
+    get_soft(version, spread, blur) supplies the output of soften().
+    """
+    changes = variation_for(opts, glyph)
+    # Full strength can wipe out very small or thin glyphs, so ease off until they survive.
+    for strength in (1, 0.5, 0.25, 0.1):
+        result = []
+        for v, change in enumerate(changes, 1):
+            threshold = min(0.95, max(0.05, opts.threshold + change["weight"]))
+            bitmap = get_soft(v, round(opts.spread * strength), opts.blur * strength) < threshold
+            result.append((bitmap, change, bitmap.sum() / max(1, source_ink)))
+        if all(0.6 < ratio < 1.5 for _, _, ratio in result):
+            return result, strength
+    return None, 0
 
 
 def distress_glyph(job):
     """Return the glyph's name, [(outline, ink compared with the source)], and how much the effect was reduced."""
     opts, glyph, char, advance, upem, images = job
-    image, origin = draw_glyph(face, char, advance * PX_PER_EM / upem)
-    source_ink = (np.array(image.convert("L")) < 128).sum()
+    image, origin = draw_glyph(load_face(opts.drawing), char, advance * PX_PER_EM / upem)
     path = Path(images, f"{glyph}.source.png")
     image.save(path)
-    changes = variation_for(opts, glyph)
-    # Full strength can wipe out very small or thin glyphs, so ease off until they survive.
-    for strength in (1, 0.5, 0.25, 0.1):
-        bitmaps = [rough(path, image.size, seed_for(opts.seed, glyph, v), round(opts.spread * strength),
-                         opts.blur * strength, min(0.95, max(0.05, opts.threshold + change["weight"])))
-                   for v, change in enumerate(changes, 1)]
-        ratios = [b.sum() / max(1, source_ink) for b in bitmaps]
-        if min(ratios) > 0.6 and max(ratios) < 1.5:
-            break
-    else:
+    versions, strength = make_versions(
+        opts, glyph, ink_of(image),
+        lambda v, spread, blur: soften(path, image.size, seed_for(opts.seed, glyph, v), spread, blur))
+    if versions is None:
         return glyph, None, 0
     result = []
-    for v, (bitmap, change, ratio) in enumerate(zip(bitmaps, changes, ratios), 1):
+    for v, (bitmap, change, ratio) in enumerate(versions, 1):
         try:
             result.append((trace(bitmap, origin, upem, change), ratio))
         except Exception as error:
@@ -338,15 +372,23 @@ def reserved_name(source, licences):
     return "Ubuntu" if any("UBUNTU FONT LICENCE" in text.upper() for text in texts) else None
 
 
-def save_unhinted(font_path, path):
-    """Save a copy to draw from. Hinting can move parts of a glyph, even at large sizes."""
-    font = TTFont(font_path)
+def save_unhinted(font_path, path, only=None):
+    """Save a copy to draw from. Hinting can move parts of a glyph, even at large sizes.
+
+    With `only`, just those glyphs are cleaned, which is much faster.
+    """
+    font = TTFont(font_path, recalcBBoxes=only is None)
     for table in ("fpgm", "prep", "cvt ", "hdmx", "LTSH", "VDMX"):
         if table in font:
             del font[table]
     if "glyf" in font:
-        for glyph in font.getGlyphOrder():
-            font["glyf"][glyph].removeHinting()
+        glyf, todo, done = font["glyf"], list(only or font.getGlyphOrder()), set()
+        while todo:
+            name = todo.pop()
+            if name not in done:
+                done.add(name)
+                glyf[name].removeHinting()
+                todo += glyf[name].getComponentNames(glyf)
         font["maxp"].maxSizeOfInstructions = 0
     font.save(path)
 
@@ -481,6 +523,290 @@ def write_samples(ttf, opts, versions):
     return pages
 
 
+# --- Previews ----------------------------------------------------------------
+
+PREVIEW_GLYPHS = "ARSaegm8&"
+
+
+class Previewer:
+    """Draws a few glyphs quickly, straight from the bitmaps, without tracing them or making a font.
+
+    Keeps the output of soften(), so that settings which don't affect it are
+    almost instant to change.
+    """
+    SHRINK = 4  # working pixels per preview pixel
+
+    def __init__(self, jobs, temporary):
+        self.pool = ProcessPoolExecutor(jobs, initializer=start_worker, initargs=(True,))
+        self.temporary = temporary
+        self.cache = {}
+        self.source = self.source_key = None
+
+    def close(self):
+        self.pool.shutdown(cancel_futures=True)
+
+    def load(self, opts):
+        """Open the source font, unless it is the one from last time."""
+        key = (opts.font, opts.google, opts.google_commit, opts.style, opts.preview)
+        if key == self.source_key:
+            return
+        font, path, _ = load_source(opts, self.temporary)
+        cmap = font.getBestCmap()
+        missing = [c for c in opts.preview if ord(c) not in cmap]
+        if missing:
+            sys.exit(f"The font has no glyph for: {' '.join(missing)}")
+        folder = Path(tempfile.mkdtemp(dir=self.temporary))
+        self.drawing = str(folder / "unhinted.ttf")
+        glyphs = {c: cmap[ord(c)] for c in dict.fromkeys(opts.preview) if not c.isspace()}
+        if not glyphs:
+            sys.exit("Give at least one visible character to preview")
+        save_unhinted(path, self.drawing, set(glyphs.values()))
+        self.source, self.glyphs = font, glyphs
+        self.images, self.cache = {}, {}
+        upem = font["head"].unitsPerEm
+        for c, glyph in glyphs.items():
+            advance = font["hmtx"][glyph][0] * PX_PER_EM / upem
+            image, origin = draw_glyph(load_face(self.drawing), c, advance)
+            file = folder / f"{len(self.images)}.png"
+            image.save(file)
+            self.images[c] = (image, origin, advance, file, ink_of(image))
+        self.source_key = key
+
+    def soft(self, opts, c, v, spread, blur):
+        """The future output of soften(), starting work on it if necessary."""
+        key = (c, v, opts.seed, spread, blur)
+        if key not in self.cache:
+            image, _, _, file, _ = self.images[c]
+            seed = seed_for(opts.seed, self.glyphs[c], v)
+            self.cache[key] = self.pool.submit(soften_job, file, image.size, seed, spread, blur)
+        return self.cache[key]
+
+    def draw(self, opts):
+        """Write the preview image. Return its path and the average ink compared with the source."""
+        self.load(opts)
+        if len(self.cache) > 40 * len(self.glyphs) * opts.variants:  # about 1 MB each
+            self.cache.clear()
+        for c in self.glyphs:
+            for v in range(1, opts.variants + 1):
+                self.soft(opts, c, v, round(opts.spread), opts.blur)
+
+        n, hhea = self.SHRINK, self.source["hhea"]
+        per_unit = PX_PER_EM / self.source["head"].unitsPerEm
+        ascent = round(hhea.ascent * per_unit) + 20
+        height = (ascent + round(-hhea.descent * per_unit) + 20) // n * n
+        width = (math.ceil(max(advance for _, _, advance, _, _ in self.images.values())) + 60) // n * n
+        left = 80
+        sheet = Image.new("L", (left + len(self.glyphs) * width // n, (opts.variants + 1) * height // n), 255)
+        pen = ImageDraw.Draw(sheet)
+        pen.rectangle((0, 0, sheet.width, height // n - 1), fill=228)
+        label = ImageFont.load_default(14)
+        for row in range(opts.variants + 1):
+            pen.text((10, (row * height + ascent) // n), f"version {row}" if row else "original",
+                     font=label, fill=90, anchor="ls")
+
+        ratios = []
+        nothing = {"rotate": 0, "shift_x": 0, "shift_y": 0}
+        for column, (c, glyph) in enumerate(self.glyphs.items()):
+            image, origin, advance, _, source_ink = self.images[c]
+            versions, _ = make_versions(opts, glyph, source_ink,
+                                        lambda v, spread, blur: self.soft(opts, c, v, spread, blur).result())
+            source = np.array(image.convert("L")) < 128
+            rows = [(source, nothing, 1)] + (versions or [(source, nothing, 1)] * opts.variants)
+            ratios += [ratio for _, _, ratio in rows[1:]]
+            for row, (bitmap, change, _) in enumerate(rows):
+                cell = place(bitmap, origin, change, ((width - advance) / 2, ascent), (width, height))
+                ink = cell.reduce(n)
+                spot = (left + column * width // n, row * height // n)
+                sheet.paste(0, (*spot, spot[0] + ink.width, spot[1] + ink.height), ink)
+
+        ratio = float(np.mean(ratios))
+        sheet = add_caption(sheet, [self.source["name"].getDebugName(4) or "Unnamed font",
+                                    *describe_settings(opts), f"ink {ratio:.0%}"])
+        folder = Path(opts.out) / "preview"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "preview.png"
+        partial = folder / ".preview.part.png"  # so that a viewer never sees half an image
+        sheet.save(partial, compress_level=1)
+        partial.replace(path)
+        return path, ratio
+
+
+def describe_settings(opts):
+    """The settings that affect the look, for the caption of a preview."""
+    keys = ("variants", "seed", "spread", "blur", "threshold", "variation", "rotate", "shift_x", "shift_y", "weight")
+    return [f"{key} {getattr(opts, key):g}" for key in keys]
+
+
+def add_caption(sheet, parts):
+    """Add a line of text below the image, or more lines if it is too narrow for one."""
+    font, margin, line_height, gap = ImageFont.load_default(14), 10, 20, "   "
+    lines = [parts[0]]
+    for part in parts[1:]:
+        longer = lines[-1] + gap + part
+        if font.getlength(longer) <= sheet.width - 2 * margin:
+            lines[-1] = longer
+        else:
+            lines.append(part)
+    width = max(sheet.width, math.ceil(max(map(font.getlength, lines))) + 2 * margin)
+    result = Image.new("L", (width, sheet.height + line_height * len(lines) + 2 * margin), 255)
+    result.paste(sheet)
+    pen = ImageDraw.Draw(result)
+    pen.line((0, sheet.height, width, sheet.height), fill=200)
+    for i, text in enumerate(lines):
+        pen.text((margin, sheet.height + margin + i * line_height), text, font=font, fill=60)
+    return result
+
+
+def save_snapshot(opts, preview_path):
+    """Keep a copy of the preview, and a config file that makes it again. Return the image's path."""
+    stamp = name = time.strftime("%Y-%m-%d_%H-%M-%S")
+    folder, number = preview_path.parent, 1
+    while (folder / f"{name}.png").exists() or (folder / f"{name}.toml").exists():
+        number += 1
+        name = f"{stamp}-{number}"
+    # Write the settings in use and not a copy of the config file, which may have changed since,
+    # doesn't include the command line's options, and can have paths relative to its own folder.
+    lines = ["# Snapshot of a Distress preview. Use it with --config.",
+             f"# Glyphs shown: {json.dumps(opts.preview, ensure_ascii=False)}"]
+    for key in SETTINGS:
+        value = getattr(opts, key)
+        if key == "jobs" or value == "" and key != "glyphs":
+            continue
+        if key in ("font", "out"):
+            value = str(Path(value).resolve())
+        # JSON's strings, numbers, true and false are all valid TOML.
+        lines.append(f"{key} = {json.dumps(value, ensure_ascii=False)}")
+    if opts.subsets:
+        lines.append(f"subsets = {json.dumps(opts.subsets)}")
+    (folder / f"{name}.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    shutil.copyfile(preview_path, folder / f"{name}.png")
+    return folder / f"{name}.png"
+
+
+def soften_job(*args):
+    return soften(*args)
+
+
+def place(bitmap, origin, change, target, size):
+    """Put a glyph's origin at `target` in a new image, turned and shifted as trace() does it. Ink is 255."""
+    rows, columns = np.nonzero(bitmap)
+    centre_x, centre_y = columns.mean(), rows.mean()
+    angle = math.radians(change["rotate"])
+    cos, sin = math.cos(angle), math.sin(angle)
+    x = target[0] + centre_x - origin[0] + change["shift_x"] * PX_PER_EM / 1000
+    y = target[1] + centre_y - origin[1] - change["shift_y"] * PX_PER_EM / 1000
+    # Pillow wants the way back, from the new image to the old one.
+    inverse = (cos, -sin, centre_x - cos * x + sin * y, sin, cos, centre_y - sin * x - cos * y)
+    ink = Image.fromarray(np.where(bitmap, 255, 0).astype(np.uint8))
+    return ink.transform(size, Image.Transform.AFFINE, inverse, Image.Resampling.BILINEAR)
+
+
+def preview(opts, temporary, started):
+    previewer = Previewer(min(opts.jobs, len(opts.preview) * opts.variants), temporary)
+    try:
+        print("Drawing the preview...", flush=True)
+        path, ratio = previewer.draw(opts)
+        print(f"Finished in {time.perf_counter() - started:.2f} s; ink is {ratio:.0%} of the source")
+        print(f"Wrote {path}", flush=True)
+        if opts.watch:
+            with key_presses() as wait_for_key:
+                watch(opts, previewer, path, wait_for_key)
+    except KeyboardInterrupt:
+        print()
+    finally:
+        previewer.close()
+
+
+@contextlib.contextmanager
+def key_presses():
+    """Give a function that waits up to some seconds for a key, and returns what was typed.
+
+    Without a terminal to read from, it gives None.
+    """
+    if not sys.stdin or not sys.stdin.isatty():
+        yield None
+        return
+    terminal = sys.stdin.fileno()
+    before = termios.tcgetattr(terminal)
+
+    def wait_for_key(seconds):
+        ready, _, _ = select.select([terminal], [], [], seconds)
+        if not ready:
+            return ""
+        # Reading nothing means that the terminal has gone, so quit.
+        return os.read(terminal, 64).decode(errors="ignore") or "q"
+
+    try:
+        tty.setcbreak(terminal)  # get keys at once, without Enter; Ctrl+C still works
+        yield wait_for_key
+    finally:
+        termios.tcsetattr(terminal, termios.TCSADRAIN, before)
+
+
+def describe_changes(old, new):
+    changes = []
+    for key in [*SETTINGS, "preview"]:
+        before, after = getattr(old, key), getattr(new, key)
+        if before != after:
+            changes.append(f"{key} {before} -> {after}")
+    return ", ".join(changes) or "no settings changed"
+
+
+def watch(opts, previewer, path, wait_for_key):
+    def stamp():
+        try:
+            status = opts.config.stat()
+            return status.st_mtime_ns, status.st_size, status.st_ino
+        except OSError:  # some editors replace the file, so it can be missing for a moment
+            return None
+
+    def prompt():
+        keys = "[S] snapshot  [Q] quit" if wait_for_key else "Ctrl+C to quit"
+        print(f"\nWaiting for changes to {opts.config}   {keys}", flush=True)
+
+    def snapshot():
+        try:
+            saved = save_snapshot(opts, path)
+            print(f"{time.strftime('%H:%M:%S')} Snapshot saved: {saved} and {saved.stem}.toml", flush=True)
+        except OSError as error:
+            print(f"The snapshot couldn't be saved: {error}", flush=True)
+        prompt()
+
+    last = opts.stamp
+    prompt()
+    while True:
+        keys = ""
+        if wait_for_key:
+            keys = wait_for_key(0.05).lower()
+            if "q" in keys:
+                return
+        else:
+            time.sleep(0.05)
+        now = stamp()
+        if now is None or now == last:
+            if "s" in keys:
+                snapshot()
+            continue
+        last, started = now, time.perf_counter()
+        clock = time.strftime("%H:%M:%S")
+        messages = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(messages):  # argparse adds its whole usage text to an error
+                new = read_settings()
+            print(f"{clock} Updating: {describe_changes(opts, new)}...", flush=True)
+            path, ratio = previewer.draw(new)
+            opts = new
+            print(f"{time.strftime('%H:%M:%S')} Finished in {time.perf_counter() - started:.2f} s; "
+                  f"ink is {ratio:.0%} of the source", flush=True)
+        except SystemExit as problem:  # a mistake in the settings: keep the last preview, and wait for a fix
+            reason = problem.code if isinstance(problem.code, str) else messages.getvalue().strip().split("\n")[-1]
+            print(f"{clock} Not updated: {reason}", flush=True)
+        if "s" in keys:  # pressed just after saving the config, so it is meant for the new preview
+            snapshot()
+        else:
+            prompt()
+
+
 # --- Settings ----------------------------------------------------------------
 
 def read_config(path):
@@ -521,11 +847,19 @@ def read_settings():
             shown = "out/ beside this script" if key == "out" else default
             note = f" (default: {shown})" if shown != "" else ""
             p.add_argument(flag, type=type(default), metavar=key.upper(), help=text + note)
+    p.add_argument("--preview", nargs="?", const=PREVIEW_GLYPHS, metavar="GLYPHS",
+                   help=f"only draw a quick picture of a few glyphs (default: {PREVIEW_GLYPHS})")
+    p.add_argument("--watch", action="store_true", help="keep the preview up to date as you edit the --config file")
     group = p.add_argument_group("subsets", "Use these in place of --glyphs, or with it. They add up.")
     for key, (_, text) in SUBSETS.items():
         group.add_argument(f"--{key}", dest="subsets", action="append_const", const=key, help=text)
     command = vars(p.parse_args())
-    config = read_config(command.pop("config")) if "config" in command else {}
+    config_path = command.pop("config", None)
+    stamp = None
+    if config_path and config_path.is_file():  # taken before reading, so that no edit is missed
+        status = config_path.stat()
+        stamp = status.st_mtime_ns, status.st_size, status.st_ino
+    config = read_config(config_path) if config_path else {}
     if "glyphs" in command or "subsets" in command:  # a selection replaces the config's selection
         config.pop("glyphs", None)
         config.pop("subsets", None)
@@ -534,6 +868,13 @@ def read_settings():
         config.pop("google", None)
     given = config | command
     opts = SimpleNamespace(**({k: v[0] for k, v in SETTINGS.items()} | {"subsets": []} | given))
+    opts.config, opts.stamp = config_path, stamp
+    opts.watch = given.get("watch", False)
+    opts.preview = given.get("preview", PREVIEW_GLYPHS if opts.watch else None)
+    if opts.watch and not config_path:
+        p.error("--watch needs a --config file to watch")
+    if opts.preview is not None and not opts.preview.strip():
+        p.error("give at least one character to preview")
     if opts.subsets and "glyphs" not in given:
         opts.glyphs = ""
 
@@ -571,13 +912,17 @@ def choose_characters(opts, cmap):
 
 
 def main():
+    started = time.perf_counter()
     opts = read_settings()
     try:
         ctypes.CDLL("libgegl-0.4.so.0")
     except OSError:
         sys.exit("The GEGL library is missing. On Debian or Ubuntu: sudo apt install gegl")
     with tempfile.TemporaryDirectory() as temporary:
-        build(opts, Path(temporary))
+        if opts.preview:
+            preview(opts, Path(temporary), started)
+        else:
+            build(opts, Path(temporary))
 
 
 def build(opts, temporary):
@@ -597,7 +942,7 @@ def build(opts, temporary):
     # Sort the glyphs into those to distress and those to copy.
     blanks, joining, marks, jobs = [], [], [], []
     outlines = {".notdef": copy_outline(source, ".notdef")}
-    face = ImageFont.truetype(opts.drawing, PX_PER_EM, layout_engine=ImageFont.Layout.BASIC)
+    face = load_face(opts.drawing)
     for glyph, c in first_char.items():
         if unicodedata.category(c).startswith("M"):
             marks.append(glyph)
@@ -617,7 +962,7 @@ def build(opts, temporary):
     # Accents get one version, because they aren't part of the rotation.
     items = [(single if g in marks else opts, g, first_char[g], metrics[g][0], upem, str(images.resolve()))
              for g in jobs]
-    with ProcessPoolExecutor(opts.jobs, initializer=start_worker, initargs=(opts,)) as pool:
+    with ProcessPoolExecutor(opts.jobs, initializer=start_worker) as pool:
         for done, (glyph, result, strength) in enumerate(pool.map(distress_glyph, items, chunksize=4), 1):
             finished[glyph] = result
             eased += 0 < strength < 1
