@@ -57,7 +57,7 @@ def fetch(family, weight, italic, commit=COMMIT):
     """Download a family's font for this weight and slant. Return its path, which may be a variable font."""
     slug = re.sub(r"[^a-z0-9]", "", family.lower())
     if not slug:
-        raise FontNotFound("Give the name of a Google font, such as 'Cascadia Code'")
+        raise FontNotFound("Give the name of a Google font, such as 'Courier Prime'")
     if not re.fullmatch(r"[\w.-]+", commit) or commit.startswith("."):
         raise FontNotFound(f"'{commit}' isn't a commit or branch name")
     folder = FOLDER / commit[:12] / slug

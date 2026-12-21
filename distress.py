@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Make a distressed font, with several versions of each glyph, from any font.
 
-The effect is modelled on TT2020 Style D. For each glyph and version:
+For each glyph and version:
 
-    draw -> GEGL (spread, spread, blur, threshold) -> trace -> TrueType outline
+    draw -> effect -> threshold -> trace -> TrueType outline
+
+The effects are in the effects folder.
 
 The font rotates through the versions with the OpenType `calt` feature.
 Every option can also be set in a TOML file: see distress.example.toml.
 """
 import argparse
 import contextlib
-import ctypes
 import hashlib
 import io
 import json
@@ -28,11 +29,10 @@ import time
 import tomllib
 import tty
 import unicodedata
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
-from xml.sax.saxutils import quoteattr
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # numpy starts faster, and has nothing to share out
 
@@ -48,24 +48,24 @@ from fontTools.varLib import instancer
 from PIL import Image, ImageDraw, ImageFont
 
 import google_fonts
+from effects import EFFECT_SETTINGS, EFFECTS
 
 HERE = Path(__file__).resolve().parent
 
 # name: (default, help). The names are used for the command line and the config file.
 SETTINGS = {
     "font": ("", "TTF or OTF file to start from"),
-    "google": ("", "a Google Fonts family to download and start from, such as 'Cascadia Code'"),
+    "google": ("", "a Google Fonts family to download and start from, such as 'Courier Prime'"),
     "google_commit": (google_fonts.COMMIT, "version of the Google Fonts repository; 'main' is the latest"),
     "style": ("", "the style to use from a Google font or variable font, such as 'Light' or 'Bold Italic' "
                   "(default: Regular)"),
     "name": ("Distress", "family name for the new font"),
-    "prefix": (False, "put the name before the old one, as in 'Distress Cascadia Code', instead of replacing it"),
+    "prefix": (False, "put the name before the old one, as in 'Distress Courier Prime', instead of replacing it"),
     "out": (str(HERE / "out"), "output folder; each source font gets its own subfolder"),
     "glyphs": ("all", "the characters to include, such as ABC123, or 'all'"),
     "variants": (4, "versions of each glyph"),
     "seed": (1, "change this for a different random pattern"),
-    "spread": (35, "roughness, in pixels at 625 pixels per em"),
-    "blur": (3.5, "smoothing, in pixels at 625 pixels per em"),
+    "effect": ("rough", f"the kind of distress: {' or '.join(EFFECTS)}"),
     "threshold": (0.73, "boldness, from 0 to 1"),
     "variation": (1.0, "how much the versions differ: multiplies the four settings below; "
                        "0 leaves only the random roughness"),
@@ -99,68 +99,12 @@ SUBSETS = {
 # box drawing, block elements, Powerline symbols, legacy computing symbols.
 JOINING = ((0x2500, 0x259F), (0xE0A0, 0xE0D7), (0x1FB00, 0x1FBFF))
 
-# TT2020 Style D also worked at 0.625 pixels per 1/1000 em, so spread and blur mean the same here.
+# TT2020 Style D also worked at 0.625 pixels per 1/1000 em, so sizes in pixels mean the same here.
 PX_PER_EM = 625
-PAD = 60  # white border, which must be wider than the spread can move ink
+PAD = 60  # white border, which must be wider than an effect can move ink
 WEIGHTS = {"Thin": 100, "ExtraLight": 200, "Light": 300, "Regular": 400, "Medium": 500,
            "SemiBold": 600, "Bold": 700, "ExtraBold": 800, "Black": 900}
 RIBBI = ("Regular", "Bold", "Italic", "Bold Italic")
-
-
-# --- GEGL --------------------------------------------------------------------
-# Called as a library, because starting the gegl command takes ten times as long as the effect.
-
-class Rectangle(ctypes.Structure):
-    _fields_ = [(field, ctypes.c_int) for field in ("x", "y", "width", "height")]
-
-
-class Gegl:
-    def __init__(self):
-        os.environ["GEGL_THREADS"] = "1"  # the parallelism is one process per core
-        self.gegl = ctypes.CDLL("libgegl-0.4.so.0")
-        self.babl = ctypes.CDLL("libbabl-0.1.so.0")
-        self.gobject = ctypes.CDLL("libgobject-2.0.so.0")
-        self.gegl.gegl_node_new_from_xml.restype = ctypes.c_void_p
-        self.gegl.gegl_node_new_from_xml.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
-        self.gegl.gegl_node_blit.restype = None
-        self.gegl.gegl_node_blit.argtypes = [
-            ctypes.c_void_p, ctypes.c_double, ctypes.POINTER(Rectangle),
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
-        self.babl.babl_format.restype = ctypes.c_void_p
-        self.babl.babl_format.argtypes = [ctypes.c_char_p]
-        self.gobject.g_object_unref.argtypes = [ctypes.c_void_p]
-        self.gegl.gegl_init(None, None)
-
-    def run(self, path, size, operations):
-        """Apply [(operation, parameters)] to a PNG. Return the brightness of each pixel, from 0 to 1."""
-        width, height = size
-        nodes = []
-        for name, params in [("gegl:png-load", {"path": path}), *operations]:
-            xml = "".join(f"<param name={quoteattr(k)}>{v}</param>" for k, v in params.items())
-            nodes.insert(0, f"<node operation='{name}'><params>{xml}</params></node>")
-        graph = self.gegl.gegl_node_new_from_xml(f"<gegl>{''.join(nodes)}</gegl>".encode(), b"/")
-        if not graph:
-            raise RuntimeError("GEGL rejected the effect")
-        pixels = np.zeros((height, width), np.float32)
-        self.gegl.gegl_node_blit(graph, 1.0, ctypes.byref(Rectangle(0, 0, width, height)),
-                                 self.babl.babl_format(b"Y' float"), pixels.ctypes.data, width * 4, 0)
-        self.gobject.g_object_unref(graph)
-        if pixels[0, 0] < 0.99:  # the corner is always white
-            raise RuntimeError("GEGL returned an unusable image")
-        return pixels
-
-
-def soften(path, size, seed, spread, blur):
-    """The slow part of TT2020 Style D's effect: scatter the pixels twice, then blur.
-
-    A threshold finishes it. That is done separately so that previews can
-    change the threshold without repeating this.
-    """
-    scatter = ("gegl:noise-spread", {"amount-x": spread, "amount-y": spread, "seed": seed})
-    return gegl.run(path, size, [
-        scatter, scatter,
-        ("gegl:gaussian-blur", {"std-dev-x": blur, "std-dev-y": blur}),
-    ])
 
 
 # --- One glyph (in a worker process) -----------------------------------------
@@ -238,11 +182,21 @@ def trace(bitmap, origin, upem, change):
     return outline
 
 
-def start_worker(ignore_interrupt=False):
-    global gegl
-    if ignore_interrupt:  # Ctrl+C reaches every process, but only the main one should act on it
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-    gegl = Gegl()
+def ignore_interrupt():
+    """Ctrl+C reaches every process, but only the main one should act on it."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+def soften(effect, *args):
+    """The slow part of an effect. A threshold finishes it.
+
+    That is done separately so that previews can change the threshold without repeating this.
+    """
+    return EFFECTS[effect].soften(*args)
+
+
+def effect_settings(opts):
+    return {key: getattr(opts, key) for key in EFFECTS[opts.effect].SETTINGS}
 
 
 @lru_cache(maxsize=4)
@@ -257,17 +211,18 @@ def ink_of(image):
 def make_versions(opts, glyph, source_ink, get_soft):
     """Return [(bitmap, how it varies, ink compared with the source)], and how much the effect was reduced.
 
-    get_soft(version, spread, blur) supplies the output of soften().
+    get_soft(version, strength) supplies the output of soften().
     """
     changes = variation_for(opts, glyph)
+    least, most = EFFECTS[opts.effect].INK_LIMITS
     # Full strength can wipe out very small or thin glyphs, so ease off until they survive.
     for strength in (1, 0.5, 0.25, 0.1):
         result = []
         for v, change in enumerate(changes, 1):
             threshold = min(0.95, max(0.05, opts.threshold + change["weight"]))
-            bitmap = get_soft(v, round(opts.spread * strength), opts.blur * strength) < threshold
+            bitmap = get_soft(v, strength) < threshold
             result.append((bitmap, change, bitmap.sum() / max(1, source_ink)))
-        if all(0.6 < ratio < 1.5 for _, _, ratio in result):
+        if all(least < ratio < most for _, _, ratio in result):
             return result, strength
     return None, 0
 
@@ -280,7 +235,8 @@ def distress_glyph(job):
     image.save(path)
     versions, strength = make_versions(
         opts, glyph, ink_of(image),
-        lambda v, spread, blur: soften(path, image.size, seed_for(opts.seed, glyph, v), spread, blur))
+        lambda v, strength: soften(opts.effect, path, image.size, seed_for(opts.seed, glyph, v),
+                                   effect_settings(opts), strength))
     if versions is None:
         return glyph, None, 0
     result = []
@@ -537,7 +493,7 @@ class Previewer:
     SHRINK = 4  # working pixels per preview pixel
 
     def __init__(self, jobs, temporary):
-        self.pool = ProcessPoolExecutor(jobs, initializer=start_worker, initargs=(True,))
+        self.pool = ProcessPoolExecutor(jobs, initializer=ignore_interrupt)
         self.temporary = temporary
         self.cache = {}
         self.source = self.source_key = None
@@ -572,23 +528,25 @@ class Previewer:
             self.images[c] = (image, origin, advance, file, ink_of(image))
         self.source_key = key
 
-    def soft(self, opts, c, v, spread, blur):
+    def soft(self, opts, c, v, strength):
         """The future output of soften(), starting work on it if necessary."""
-        key = (c, v, opts.seed, spread, blur)
+        settings = effect_settings(opts)
+        key = (c, v, opts.seed, strength, opts.effect, *settings.values())
         if key not in self.cache:
             image, _, _, file, _ = self.images[c]
             seed = seed_for(opts.seed, self.glyphs[c], v)
-            self.cache[key] = self.pool.submit(soften_job, file, image.size, seed, spread, blur)
+            self.cache[key] = self.pool.submit(soften, opts.effect, file, image.size, seed, settings, strength)
         return self.cache[key]
 
     def draw(self, opts):
-        """Write the preview image. Return its path and the average ink compared with the source."""
+        """Write the preview image. Return its path and a sentence about the ink."""
+        prepare_effect(opts)
         self.load(opts)
         if len(self.cache) > 40 * len(self.glyphs) * opts.variants:  # about 1 MB each
             self.cache.clear()
         for c in self.glyphs:
             for v in range(1, opts.variants + 1):
-                self.soft(opts, c, v, round(opts.spread), opts.blur)
+                self.soft(opts, c, v, 1)
 
         n, hhea = self.SHRINK, self.source["hhea"]
         per_unit = PX_PER_EM / self.source["head"].unitsPerEm
@@ -604,12 +562,21 @@ class Previewer:
             pen.text((10, (row * height + ascent) // n), f"version {row}" if row else "original",
                      font=label, fill=90, anchor="ls")
 
+        def versions_of(c):
+            def get_soft(v, strength):
+                # Ask for all the versions at once, so that they are made in parallel.
+                return [self.soft(opts, c, i, strength) for i in range(1, opts.variants + 1)][v - 1].result()
+            return make_versions(opts, self.glyphs[c], self.images[c][4], get_soft)
+
+        # In threads, so that glyphs which need a weaker effect don't wait for each other.
+        with ThreadPoolExecutor(len(self.glyphs)) as threads:
+            results = list(threads.map(versions_of, self.glyphs))
+        eased = sum(strength < 1 for _, strength in results)
+
         ratios = []
         nothing = {"rotate": 0, "shift_x": 0, "shift_y": 0}
-        for column, (c, glyph) in enumerate(self.glyphs.items()):
-            image, origin, advance, _, source_ink = self.images[c]
-            versions, _ = make_versions(opts, glyph, source_ink,
-                                        lambda v, spread, blur: self.soft(opts, c, v, spread, blur).result())
+        for column, (c, (versions, _)) in enumerate(zip(self.glyphs, results)):
+            image, origin, advance, _, _ = self.images[c]
             source = np.array(image.convert("L")) < 128
             rows = [(source, nothing, 1)] + (versions or [(source, nothing, 1)] * opts.variants)
             ratios += [ratio for _, _, ratio in rows[1:]]
@@ -621,20 +588,26 @@ class Previewer:
 
         ratio = float(np.mean(ratios))
         sheet = add_caption(sheet, [self.source["name"].getDebugName(4) or "Unnamed font",
-                                    *describe_settings(opts), f"ink {ratio:.0%}"])
+                                    *describe_settings(opts), f"ink {ratio:.0%}",
+                                    *([f"weakened for {eased} of {len(results)} glyphs"] if eased else [])])
         folder = Path(opts.out) / "preview"
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / "preview.png"
         partial = folder / ".preview.part.png"  # so that a viewer never sees half an image
         sheet.save(partial, compress_level=1)
         partial.replace(path)
-        return path, ratio
+        summary = f"ink is {ratio:.0%} of the source"
+        if eased:
+            least, most = EFFECTS[opts.effect].INK_LIMITS
+            summary += (f"\n         {eased} of {len(results)} glyphs got a weaker effect, because their ink would be "
+                        f"under {least:.0%} or over {most:.0%}. Try a different threshold or weight")
+        return path, summary
 
 
 def describe_settings(opts):
     """The settings that affect the look, for the caption of a preview."""
-    keys = ("variants", "seed", "spread", "blur", "threshold", "variation", "rotate", "shift_x", "shift_y", "weight")
-    return [f"{key} {getattr(opts, key):g}" for key in keys]
+    keys = ("variants", "seed", *EFFECTS[opts.effect].SETTINGS, "threshold", "variation", "rotate", "shift_x", "shift_y", "weight")
+    return [f"effect {opts.effect}", *(f"{key} {getattr(opts, key):g}" for key in keys)]
 
 
 def add_caption(sheet, parts):
@@ -678,13 +651,11 @@ def save_snapshot(opts, preview_path):
         lines.append(f"{key} = {json.dumps(value, ensure_ascii=False)}")
     if opts.subsets:
         lines.append(f"subsets = {json.dumps(opts.subsets)}")
+    lines.append(f"\n[{opts.effect}]")
+    lines += [f"{key} = {json.dumps(value)}" for key, value in effect_settings(opts).items()]
     (folder / f"{name}.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
     shutil.copyfile(preview_path, folder / f"{name}.png")
     return folder / f"{name}.png"
-
-
-def soften_job(*args):
-    return soften(*args)
 
 
 def place(bitmap, origin, change, target, size):
@@ -705,8 +676,8 @@ def preview(opts, temporary, started):
     previewer = Previewer(min(opts.jobs, len(opts.preview) * opts.variants), temporary)
     try:
         print("Drawing the preview...", flush=True)
-        path, ratio = previewer.draw(opts)
-        print(f"Finished in {time.perf_counter() - started:.2f} s; ink is {ratio:.0%} of the source")
+        path, summary = previewer.draw(opts)
+        print(f"Finished in {time.perf_counter() - started:.2f} s; {summary}")
         print(f"Wrote {path}", flush=True)
         if opts.watch:
             with key_presses() as wait_for_key:
@@ -745,8 +716,10 @@ def key_presses():
 
 def describe_changes(old, new):
     changes = []
-    for key in [*SETTINGS, "preview"]:
-        before, after = getattr(old, key), getattr(new, key)
+    for key in [*SETTINGS, *EFFECT_SETTINGS, "preview"]:
+        before, after = getattr(old, key, None), getattr(new, key, None)
+        if key in EFFECT_SETTINGS and old.effect != new.effect:
+            continue
         if before != after:
             changes.append(f"{key} {before} -> {after}")
     return ", ".join(changes) or "no settings changed"
@@ -794,10 +767,10 @@ def watch(opts, previewer, path, wait_for_key):
             with contextlib.redirect_stderr(messages):  # argparse adds its whole usage text to an error
                 new = read_settings()
             print(f"{clock} Updating: {describe_changes(opts, new)}...", flush=True)
-            path, ratio = previewer.draw(new)
+            path, summary = previewer.draw(new)
             opts = new
             print(f"{time.strftime('%H:%M:%S')} Finished in {time.perf_counter() - started:.2f} s; "
-                  f"ink is {ratio:.0%} of the source", flush=True)
+                  f"{summary}", flush=True)
         except SystemExit as problem:  # a mistake in the settings: keep the last preview, and wait for a fix
             reason = problem.code if isinstance(problem.code, str) else messages.getvalue().strip().split("\n")[-1]
             print(f"{clock} Not updated: {reason}", flush=True)
@@ -814,18 +787,34 @@ def read_config(path):
         config = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as error:
         sys.exit(f"Can't read {path}: {error}")
-    for key, value in config.items():
+    def check(key, value, default, where=""):
+        kind = type(default)
+        if kind is float and type(value) is int:
+            return float(value)
+        if type(value) is not kind:
+            sys.exit(f"{path}: {where}{key} must be of type {kind.__name__}, like {default!r}")
+        return value
+
+    sections = {}
+    for key, value in list(config.items()):
         if key == "subsets":
             if not isinstance(value, list) or not set(map(str, value)) <= set(SUBSETS):
                 sys.exit(f"{path}: subsets must be a list of: {', '.join(SUBSETS)}")
-            continue
-        if key not in SETTINGS:
-            sys.exit(f"{path}: unknown setting '{key}'. The settings are: {', '.join([*SETTINGS, 'subsets'])}")
-        kind = type(SETTINGS[key][0])
-        if kind is float and type(value) is int:
-            config[key] = float(value)
-        elif type(value) is not kind:
-            sys.exit(f"{path}: {key} must be of type {kind.__name__}, like {SETTINGS[key][0]!r}")
+        elif key in EFFECTS and isinstance(value, dict):
+            settings = EFFECTS[key].SETTINGS
+            for name in value:
+                if name not in settings:
+                    sys.exit(f"{path}: unknown setting '{name}' in [{key}]. It has: {', '.join(settings)}")
+            sections[key] = {name: check(name, v, settings[name][0], f"[{key}] ") for name, v in value.items()}
+            del config[key]
+        elif key in SETTINGS:
+            config[key] = check(key, value, SETTINGS[key][0])
+        elif key in EFFECT_SETTINGS:  # an effect's settings also work outside its section
+            config[key] = check(key, value, EFFECT_SETTINGS[key][1])
+        else:
+            sys.exit(f"{path}: unknown setting '{key}'. The settings are: {', '.join([*SETTINGS, 'subsets'])}; "
+                     f"and sections for the effects: {', '.join(f'[{name}]' for name in EFFECTS)}")
+    config["sections"] = sections
     for key in ("font", "out"):  # relative to the config file, wherever it is run from
         if config.get(key):
             config[key] = str(path.parent / Path(config[key]).expanduser())
@@ -847,6 +836,11 @@ def read_settings():
             shown = "out/ beside this script" if key == "out" else default
             note = f" (default: {shown})" if shown != "" else ""
             p.add_argument(flag, type=type(default), metavar=key.upper(), help=text + note)
+    for name, effect in EFFECTS.items():
+        group = p.add_argument_group(f"settings of the {name} effect")
+        for key, (default, text, least, most) in effect.SETTINGS.items():
+            group.add_argument("--" + key.replace("_", "-"), type=type(default), metavar=key.upper(),
+                               help=f"{text}, from {least} to {most} (default: {default})")
     p.add_argument("--preview", nargs="?", const=PREVIEW_GLYPHS, metavar="GLYPHS",
                    help=f"only draw a quick picture of a few glyphs (default: {PREVIEW_GLYPHS})")
     p.add_argument("--watch", action="store_true", help="keep the preview up to date as you edit the --config file")
@@ -866,7 +860,16 @@ def read_settings():
     if "font" in command or "google" in command:  # and so does a font
         config.pop("font", None)
         config.pop("google", None)
-    given = config | command
+    sections = config.pop("sections", {})
+    effect = (config | command).get("effect", SETTINGS["effect"][0])
+    if effect not in EFFECTS:
+        p.error(f"there is no effect called '{effect}'. Use one of: {', '.join(EFFECTS)}")
+    for key in command:
+        if key in EFFECT_SETTINGS and EFFECT_SETTINGS[key][0] != effect:
+            p.error(f"--{key.replace('_', '-')} belongs to the {EFFECT_SETTINGS[key][0]} effect, but this is {effect}")
+    settings = EFFECTS[effect].SETTINGS
+    config = {key: value for key, value in config.items() if key not in EFFECT_SETTINGS or key in settings}
+    given = {key: setting[0] for key, setting in settings.items()} | config | sections.get(effect, {}) | command
     opts = SimpleNamespace(**({k: v[0] for k, v in SETTINGS.items()} | {"subsets": []} | given))
     opts.config, opts.stamp = config_path, stamp
     opts.watch = given.get("watch", False)
@@ -884,12 +887,13 @@ def read_settings():
         p.error(f"there is no font at {opts.font}")
     if opts.variants < 1 or opts.jobs < 1:
         p.error("variants and jobs must be at least 1")
-    if not 0 <= opts.spread <= PAD:
-        p.error(f"spread must be from 0 to {PAD}")
+    for key, (_, _, least, most) in settings.items():
+        if not least <= getattr(opts, key) <= most:
+            p.error(f"{key} must be from {least} to {most}")
     if not 0 < opts.threshold < 1:
         p.error("threshold must be between 0 and 1")
-    if min(opts.blur, opts.variation, opts.rotate, opts.shift_x, opts.shift_y, opts.weight) < 0:
-        p.error("blur, variation, rotate, shift and weight can't be negative")
+    if min(opts.variation, opts.rotate, opts.shift_x, opts.shift_y, opts.weight) < 0:
+        p.error("variation, rotate, shift and weight can't be negative")
     return opts
 
 
@@ -911,13 +915,16 @@ def choose_characters(opts, cmap):
     return chosen
 
 
+def prepare_effect(opts):
+    problem = EFFECTS[opts.effect].prepare()
+    if problem:
+        sys.exit(problem)
+
+
 def main():
     started = time.perf_counter()
     opts = read_settings()
-    try:
-        ctypes.CDLL("libgegl-0.4.so.0")
-    except OSError:
-        sys.exit("The GEGL library is missing. On Debian or Ubuntu: sudo apt install gegl")
+    prepare_effect(opts)
     with tempfile.TemporaryDirectory() as temporary:
         if opts.preview:
             preview(opts, Path(temporary), started)
@@ -962,7 +969,7 @@ def build(opts, temporary):
     # Accents get one version, because they aren't part of the rotation.
     items = [(single if g in marks else opts, g, first_char[g], metrics[g][0], upem, str(images.resolve()))
              for g in jobs]
-    with ProcessPoolExecutor(opts.jobs, initializer=start_worker) as pool:
+    with ProcessPoolExecutor(opts.jobs) as pool:
         for done, (glyph, result, strength) in enumerate(pool.map(distress_glyph, items, chunksize=4), 1):
             finished[glyph] = result
             eased += 0 < strength < 1

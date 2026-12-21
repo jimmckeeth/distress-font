@@ -5,38 +5,49 @@
 # Paths are relative to this file.
 
 # Start from a Google font, which is downloaded the first time:
-google = "Noto Sans Mono"
+google = "Courier Prime"
 # style = "Bold Italic" # for Google fonts and variable fonts (default: Regular)
 # google_commit = "main" # use the latest fonts, not the version Distress was tested with
 # Or start from a file, in place of google:
-# font = "fonts/Cascadia_Code/CascadiaCode-Regular.ttf"
+# font = "fonts/Courier_Prime/CourierPrime-Regular.ttf"
 
 name = "Distress"       # family name of the new font
-prefix = true           # true = "Distress Cascadia Code"; check the licence before sharing
+prefix = false          # true = "Distress Courier Prime"; check the licence before sharing
 # out = "out"           # output folder
 
 # What to include: "all", or the characters themselves, such as "ABC123"
-glyphs = "ascii"
-# Or use subsets in place of glyphs: upper, lower, letters, digits,
+glyphs = "all"
+# Or remove the glyphs line and use subsets: upper, lower, letters, digits,
 # punctuation, ascii, latin, greek, cyrillic
 # subsets = ["letters", "digits"]
 
 variants = 4            # versions of each glyph
 seed = 1                # change for a different random pattern
 
-# The effect
-spread = 10             # roughness, 0 to 60
-blur = 10               # smoothing (Sugggested ~3.5)
-threshold = 0.1         # boldness, 0 to 1
+effect = "rough"        # "rough" edges, or "worn" for uneven ink. Each has its own section below
+threshold = 0.73        # boldness, 0 to 1
 
 # How much the versions of a glyph differ.
 # 0 = only the random roughness, 1 = normal, 2 = twice as much
-variation = 0.5
+variation = 1.0
 # The most a version can change when variation is 1:
-rotate = 1.5            # degrees
+rotate = 1.2            # degrees
 shift_x = 8             # sideways, in 1/1000 em
 shift_y = 12            # up and down, in 1/1000 em
-weight = 0.5            # added to or taken from threshold
+weight = 0.05           # added to or taken from threshold
 
 # jobs = 8              # parallel processes (default: one per CPU core)
 keep_images = false     # save the image of every version
+
+# Sections must come last. Only the one for the chosen effect is used.
+[rough]
+spread = 35             # roughness, 0 to 60
+blur = 3.5              # smoothing, 0 to 40
+
+[worn]
+bleed = 9               # how far the edge can swell and shrink, 0 to 20
+uneven = 0.3            # how much the inking varies across a letter, 0 to 1
+patch = 45              # size of the light and heavy areas, 8 to 200
+gaps = 0.15             # how much ink is missing in flecks, 0 to 1
+fleck = 4               # size of the flecks, 1.5 to 20
+grain = 0.12            # fine roughness of the edges, 0 to 1
