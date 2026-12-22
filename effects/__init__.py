@@ -11,8 +11,8 @@ soften(path, size, seed, settings, strength)
 The caller applies the threshold. Brightness is perceptual (sRGB-like), so half ink
 is about 0.73, and the threshold setting means the same for every effect.
 """
-from . import rough, worn
+from . import halftone, rough, worn
 
-EFFECTS = {"rough": rough, "worn": worn}
+EFFECTS = {"rough": rough, "worn": worn, "halftone": halftone}
 EFFECT_SETTINGS = {key: (name, *setting) for name, effect in EFFECTS.items()
                    for key, setting in effect.SETTINGS.items()}

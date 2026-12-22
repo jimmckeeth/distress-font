@@ -60,12 +60,18 @@ SETTINGS = {
     "style": ("", "the style to use from a Google font or variable font, such as 'Light' or 'Bold Italic' "
                   "(default: Regular)"),
     "name": ("Distress", "family name for the new font"),
+    "style_name": ("", "make the new font a style of the family, such as 'Rough', so that fonts with the same "
+                       "family name are grouped together"),
     "prefix": (False, "put the name before the old one, as in 'Distress Courier Prime', instead of replacing it"),
-    "out": (str(HERE / "out"), "output folder; each source font gets its own subfolder"),
+    "out": (str(HERE / "out"), "output folder; each source font gets its own subfolder, or each family with --style-name"),
+    "format": ("both", "font files to write: ttf, woff2 or both"),
+    "full_sample": (False, "show every glyph in the sample image, not just the first three lines"),
+    "preview_file": ("preview/preview.png", "image to write with --preview or --watch; a path that isn't absolute "
+                                            "starts from the output folder"),
     "glyphs": ("all", "the characters to include, such as ABC123, or 'all'"),
     "variants": (4, "versions of each glyph"),
     "seed": (1, "change this for a different random pattern"),
-    "effect": ("worn", f"the kind of distress: {' or '.join(EFFECTS)}"),
+    "effect": ("rough", f"the kind of distress: {' or '.join(EFFECTS)}"),
     "threshold": (0.73, "boldness, from 0 to 1"),
     "variation": (1.0, "how much the versions differ: multiplies the four settings below; "
                        "0 leaves only the random roughness"),
@@ -102,6 +108,7 @@ JOINING = ((0x2500, 0x259F), (0xE0A0, 0xE0D7), (0x1FB00, 0x1FBFF))
 # TT2020 Style D also worked at 0.625 pixels per 1/1000 em, so sizes in pixels mean the same here.
 PX_PER_EM = 625
 PAD = 60  # white border, which must be wider than an effect can move ink
+TURDSIZE = 8  # potrace's name for the largest speck to drop, in pixels
 WEIGHTS = {"Thin": 100, "ExtraLight": 200, "Light": 300, "Regular": 400, "Medium": 500,
            "SemiBold": 600, "Bold": 700, "ExtraBold": 800, "Black": 900}
 RIBBI = ("Regular", "Bold", "Italic", "Bold Italic")
@@ -162,7 +169,7 @@ def trace(bitmap, origin, upem, change):
     # Flipping y already gives the clockwise outer contours that TrueType expects.
     pen = Cu2QuPen(glyph_pen, max_err=upem / 2000)
     # potracer wants True for white.
-    for curve in potrace.Bitmap(~bitmap).trace(turdsize=8):
+    for curve in potrace.Bitmap(~bitmap).trace(turdsize=TURDSIZE):
         pen.moveTo(pt(curve.start_point))
         for segment in curve.segments:
             if segment.is_corner:
@@ -177,7 +184,9 @@ def trace(bitmap, origin, upem, change):
     area = AreaPen()
     outline.draw(area, None)
     traced, drawn = -area.value / scale ** 2, bitmap.sum()
-    if abs(traced - drawn) > 0.05 * drawn + 60:
+    # Tracing rounds edges by up to 0.2 pixels, which adds up in glyphs made of many dots.
+    edges = np.count_nonzero(bitmap[1:] != bitmap[:-1]) + np.count_nonzero(bitmap[:, 1:] != bitmap[:, :-1])
+    if abs(traced - drawn) > 0.05 * drawn + 0.25 * edges + 60:
         raise RuntimeError(f"traced area is {traced:.0f} pixels, but the image has {drawn}")
     return outline
 
@@ -208,6 +217,17 @@ def ink_of(image):
     return (np.array(image.convert("L")) < 128).sum()
 
 
+def remove_specks(bitmap, largest=TURDSIZE):
+    """Remove the dots and holes that tracing would drop, so that previews and ink figures match the font."""
+    from scipy import ndimage
+    for value in (True, False):
+        parts, _ = ndimage.label(bitmap == value, np.ones((3, 3)))
+        small = np.bincount(parts.ravel()) <= largest
+        small[0] = False  # everything that isn't `value`
+        bitmap = np.where(small[parts], not value, bitmap)
+    return bitmap
+
+
 def make_versions(opts, glyph, source_ink, get_soft):
     """Return [(bitmap, how it varies, ink compared with the source)], and how much the effect was reduced.
 
@@ -220,7 +240,7 @@ def make_versions(opts, glyph, source_ink, get_soft):
         result = []
         for v, change in enumerate(changes, 1):
             threshold = min(0.95, max(0.05, opts.threshold + change["weight"]))
-            bitmap = get_soft(v, strength) < threshold
+            bitmap = remove_specks(get_soft(v, strength) < threshold)
             result.append((bitmap, change, bitmap.sum() / max(1, source_ink)))
         if all(least < ratio < most for _, _, ratio in result):
             return result, strength
@@ -381,8 +401,12 @@ def features(rotating, marks, blanks, others, variants):
     return "\n".join(lines)
 
 
-def names_for(source, family, prefix):
-    """Family and style names. Weights such as Light become part of the family name."""
+def names_for(source, family, prefix, style_name=""):
+    """Family and style names. Weights such as Light become part of the family name.
+
+    A style name also does, because older programs only know four styles in a family.
+    Newer ones read the typographic names, which keep the family together.
+    """
     def original(name_id):
         return source["name"].getDebugName(name_id) or ""
 
@@ -390,20 +414,26 @@ def names_for(source, family, prefix):
         family = f"{family} {original(16) or original(1)}"
     full_style = original(17) or original(2) or "Regular"
     style = original(2) if original(2) in RIBBI else "Italic" if "Italic" in full_style else "Regular"
-    if full_style not in RIBBI:
-        family = f"{family} {full_style.removesuffix('Italic').strip()}"
+    weight = "" if full_style in RIBBI else full_style.removesuffix("Italic").strip()
+    typographic, family = family, " ".join(filter(None, (family, style_name, weight)))
+    full_name, ps_name = f"{family} {style}", f"{family}-{style}"
+    if style_name:
+        substyle = " ".join(filter(None, (style_name, weight, style if style != "Regular" else "")))
+        full_name, ps_name = f"{typographic} {substyle}", f"{typographic}-{substyle}"
     names = {
         "copyright": original(0),
         "familyName": family,
         "styleName": style,
-        "uniqueFontIdentifier": f"{family} {style} 0.1",
-        "fullName": f"{family} {style}",
+        "uniqueFontIdentifier": f"{full_name} 0.1",
+        "fullName": full_name,
         "version": "Version 0.1",
-        "psName": f"{family.replace(' ', '')}-{style.replace(' ', '')}",
+        "psName": ps_name.replace(" ", ""),
         "description": f"Modified version of {original(4)}, made with Distress.",
         "licenseDescription": original(13) or "See the licence file supplied with this font.",
         "licenseInfoURL": original(14),
     }
+    if style_name:
+        names |= {"typographicFamily": typographic, "typographicSubfamily": substyle}
     return {key: value for key, value in names.items() if value}
 
 
@@ -435,12 +465,21 @@ def build_font(source, names, codepoints, outlines, widths, feature_code):
     return fb.font
 
 
-def write_samples(ttf, opts, versions):
-    """Draw every glyph: the unmodified original, then each version from the finished font.
+def save_image(image, path):
+    """Save an image without losing any detail, if its format allows that."""
+    image.save(path, **({"lossless": True} if path.suffix.lower() == ".webp" else {"compress_level": 1}))
 
-    `versions` maps a character to its glyph names. Large fonts take several pages.
+
+def write_samples(ttf, base, opts, versions):
+    """Draw the first glyphs, or all of them: the unmodified original, then each version from the finished font.
+
+    `versions` maps a character to its glyph names. Large fonts take several pages, named after `base`.
     """
-    columns, blocks_per_page, size, line, left = 32, 10, 48, 68, 110
+    columns, size, line, left = 32, 48, 68, 110
+    height = line * (opts.variants + 1) + 24
+    blocks_per_page = max(1, min(10, 16000 // height))  # WebP images can't be taller than 16383 pixels
+    if not opts.full_sample:
+        versions = dict(list(versions.items())[:3 * columns])
     # Give every version a private codepoint in a temporary copy, so that Pillow can draw it.
     font = TTFont(ttf)
     codes = {name: 0xF0000 + i for i, name in enumerate(dict.fromkeys(n for v in versions.values() for n in v))}
@@ -458,7 +497,6 @@ def write_samples(ttf, opts, versions):
         for start in range(0, len(chars), per_page):
             page = chars[start:start + per_page]
             blocks = [page[i:i + columns] for i in range(0, len(page), columns)]
-            height = line * (opts.variants + 1) + 24
             image = Image.new("L", (left + cell * max(map(len, blocks)) + 20, height * len(blocks) + 20), 255)
             draw = ImageDraw.Draw(image)
             for b, block in enumerate(blocks):
@@ -473,8 +511,8 @@ def write_samples(ttf, opts, versions):
                         x = left + column * cell + (cell - old.getlength(char)) / 2
                         draw.text((x, baseline), text, font=new if row else old, fill=0, anchor="ls")
             number = len(pages) + 1
-            path = ttf.with_name(f"{ttf.stem}{'' if number == 1 else f'-{number}'}.png")
-            image.save(path)
+            path = base.with_name(f"{base.name}{'' if number == 1 else f'-{number}'}.webp")
+            save_image(image, path)
             pages.append(path)
     return pages
 
@@ -482,6 +520,10 @@ def write_samples(ttf, opts, versions):
 # --- Previews ----------------------------------------------------------------
 
 PREVIEW_GLYPHS = "ARSaegm8&"
+
+
+def preview_path(opts):
+    return Path(opts.out) / Path(opts.preview_file).expanduser()
 
 
 class Previewer:
@@ -590,12 +632,14 @@ class Previewer:
         sheet = add_caption(sheet, [self.source["name"].getDebugName(4) or "Unnamed font",
                                     *describe_settings(opts), f"ink {ratio:.0%}",
                                     *([f"weakened for {eased} of {len(results)} glyphs"] if eased else [])])
-        folder = Path(opts.out) / "preview"
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / "preview.png"
-        partial = folder / ".preview.part.png"  # so that a viewer never sees half an image
-        sheet.save(partial, compress_level=1)
-        partial.replace(path)
+        path = preview_path(opts)
+        partial = path.with_name(f".{path.stem}.part{path.suffix}")  # so that a viewer never sees half an image
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            save_image(sheet, partial)
+            partial.replace(path)
+        except (OSError, ValueError) as error:  # ValueError: too large for the format
+            sys.exit(f"Can't write the preview to {path}: {error}")
         summary = f"ink is {ratio:.0%} of the source"
         if eased:
             least, most = EFFECTS[opts.effect].INK_LIMITS
@@ -630,11 +674,11 @@ def add_caption(sheet, parts):
     return result
 
 
-def save_snapshot(opts, preview_path):
+def save_snapshot(opts, image_path):
     """Keep a copy of the preview, and a config file that makes it again. Return the image's path."""
     stamp = name = time.strftime("%Y-%m-%d_%H-%M-%S")
-    folder, number = preview_path.parent, 1
-    while (folder / f"{name}.png").exists() or (folder / f"{name}.toml").exists():
+    folder, suffix, number = image_path.parent, image_path.suffix, 1
+    while (folder / f"{name}{suffix}").exists() or (folder / f"{name}.toml").exists():
         number += 1
         name = f"{stamp}-{number}"
     # Write the settings in use and not a copy of the config file, which may have changed since,
@@ -654,8 +698,8 @@ def save_snapshot(opts, preview_path):
     lines.append(f"\n[{opts.effect}]")
     lines += [f"{key} = {json.dumps(value)}" for key, value in effect_settings(opts).items()]
     (folder / f"{name}.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    shutil.copyfile(preview_path, folder / f"{name}.png")
-    return folder / f"{name}.png"
+    shutil.copyfile(image_path, folder / f"{name}{suffix}")
+    return folder / f"{name}{suffix}"
 
 
 def place(bitmap, origin, change, target, size):
@@ -878,6 +922,12 @@ def read_settings():
         p.error("--watch needs a --config file to watch")
     if opts.preview is not None and not opts.preview.strip():
         p.error("give at least one character to preview")
+    if opts.preview is not None:
+        suffix = Path(opts.preview_file).suffix.lower()
+        if Image.registered_extensions().get(suffix) not in ("PNG", "WEBP", "JPEG", "BMP", "TIFF"):
+            p.error("preview_file must be the name of an image, such as example.png")
+        if preview_path(opts).is_dir():
+            p.error(f"preview_file is a folder: {preview_path(opts)}")
     if opts.subsets and "glyphs" not in given:
         opts.glyphs = ""
 
@@ -885,6 +935,8 @@ def read_settings():
         p.error("give either a font file or --google, on the command line or in the config file")
     if opts.font and not Path(opts.font).is_file():
         p.error(f"there is no font at {opts.font}")
+    if opts.format not in ("both", "ttf", "woff2"):
+        p.error("format must be ttf, woff2 or both")
     if opts.variants < 1 or opts.jobs < 1:
         p.error("variants and jobs must be at least 1")
     for key, (_, _, least, most) in settings.items():
@@ -961,10 +1013,13 @@ def build(opts, temporary):
             jobs.append(glyph)
     single = SimpleNamespace(**(vars(opts) | {"variants": 1}))
 
-    folder = Path(opts.out) / source_path.stem
+    names = names_for(source, opts.name, opts.prefix, opts.style_name)
+    # The styles of a family share a folder. Otherwise, each source font has its own.
+    family = names.get("typographicFamily", "").replace(" ", "")
+    folder = Path(opts.out) / (family or source_path.stem)
     folder.mkdir(parents=True, exist_ok=True)
     finished, eased, weights = {}, 0, []
-    images = folder / "images" if opts.keep_images else temporary / "images"
+    images = folder / (f"{names['psName']}-images" if family else "images") if opts.keep_images else temporary / "images"
     images.mkdir(exist_ok=True)
     # Accents get one version, because they aren't part of the rotation.
     items = [(single if g in marks else opts, g, first_char[g], metrics[g][0], upem, str(images.resolve()))
@@ -1004,15 +1059,19 @@ def build(opts, temporary):
         spaces = [g for g in blanks if g not in marks]
         others = [g for g in joining + unchanged if g not in marks]
         code = features(rotating, marks, spaces or [".notdef"], others, opts.variants)
-    names = names_for(source, opts.name, opts.prefix)
     font = build_font(source, names, {ord(c): cmap[ord(c)] for c in chars}, outlines, widths, code)
-    ttf = folder / f"{names['psName']}.ttf"
+    base = folder / names["psName"]
+    # The sample image is drawn from the TTF, so it is always made, if only for that.
+    ttf = (temporary if opts.format == "woff2" else folder) / f"{base.name}.ttf"
     font.save(ttf)
-    font.flavor = "woff2"
-    font.save(ttf.with_suffix(".woff2"))
-    for old_page in folder.glob(f"{ttf.stem}-[0-9]*.png"):
+    written = [ttf] if opts.format != "woff2" else []
+    if opts.format != "ttf":
+        font.flavor = "woff2"
+        written.append(folder / f"{base.name}.woff2")
+        font.save(written[-1])
+    for old_page in folder.glob(f"{base.name}-[0-9]*.webp"):
         old_page.unlink()
-    pages = write_samples(ttf, opts, versions) if versions else []
+    pages = write_samples(ttf, base, opts, versions) if versions else []
     licences = [path for pattern in ("OFL*", "UFL*", "LICEN[CS]E*") for path in licence_folder.glob(pattern)]
     for licence in licences:
         shutil.copy(licence, folder)
@@ -1023,7 +1082,13 @@ def build(opts, temporary):
         print(f"  {eased} small or thin glyphs got a weaker effect; {len(unchanged)} couldn't take any")
     if weights:
         print(f"  ink is {np.mean(weights):.0%} of the source (range {min(weights):.0%} to {max(weights):.0%})")
-    print(f"Wrote {ttf} ({ttf.stat().st_size / 1e6:.1f} MB), .woff2 and {len(pages)} sample page(s)")
+    for path in written:
+        print(f"Wrote {path} ({path.stat().st_size / 1e6:.1f} MB)")
+    for path in pages:
+        print(f"Wrote {path}")
+    if len(names["familyName"]) > 31:
+        print(f"Note: some Windows programs only accept family names of up to 31 characters, and "
+              f"'{names['familyName']}' has {len(names['familyName'])}.")
     reserved = reserved_name(source, licences) if opts.prefix else None
     if reserved:
         print(f"Note: the licence reserves the name '{reserved}'. '{names['familyName']}' is fine for your own use, "

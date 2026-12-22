@@ -11,9 +11,11 @@ google = "Courier Prime"
 # Or start from a file, in place of google:
 # font = "fonts/Courier_Prime/CourierPrime-Regular.ttf"
 
-name = "Courier Rough"       # family name of the new font
+name = "Courier Distressed" # family name of the new font
+style_name = "Halftone"
 prefix = false          # true = "Distress Courier Prime"; check the licence before sharing
-# out = "out"           # output folder
+out = "."                   # output folder relative to this file.
+preview_file = "halftone.webp"
 
 # What to include: "all", or the characters themselves, such as "ABC123"
 glyphs = "all"
@@ -24,8 +26,8 @@ glyphs = "all"
 variants = 4            # versions of each glyph
 seed = 1                # change for a different random pattern
 
-effect = "rough"        # "rough" edges, or "worn" for uneven ink. Each has its own section below
-threshold = 0.75        # boldness, 0 to 1
+effect = "halftone"         # "rough" edges, "worn" for uneven ink, or "halftone" dots. Each has its own section below
+threshold = 0.73        # boldness, 0 to 1
 
 # How much the versions of a glyph differ.
 # 0 = only the random roughness, 1 = normal, 2 = twice as much
@@ -40,14 +42,12 @@ weight = 0.05           # added to or taken from threshold
 keep_images = false     # save the image of every version
 
 # Sections must come last. Only the one for the chosen effect is used.
-[rough]
-spread = 60             # roughness, 0 to 60
-blur = 3.5              # smoothing, 0 to 40
 
-[worn]
-bleed = 9               # how far the edge can swell and shrink, 0 to 20
-uneven = 0.3            # how much the inking varies across a letter, 0 to 1
-patch = 45              # size of the light and heavy areas, 8 to 200
-gaps = 0.15             # how much ink is missing in flecks, 0 to 1
-fleck = 4               # size of the flecks, 1.5 to 20
-grain = 0.12            # fine roughness of the edges, 0 to 1
+[halftone]
+cell = 11               # distance between dots, 8 to 60
+angle = 45              # angle of the rows of dots, 0 to 90
+tone = 0.9              # darkness, and so the size of the dots, 0.5 to 1.5
+spill = 8               # how far the dots spread past the edge of a letter, 0 to 15
+fade = 0.4              # how much of the ink fades away, 0 to 1
+fade_size = 110         # size of the faded areas, 20 to 300
+

@@ -1,0 +1,48 @@
+# Settings for distress.py. Copy this file, change what you like, and run:
+#   .venv/bin/python distress.py --config my-font.toml
+# Add --watch for a quick preview that updates each time you save this file.
+# Every line is optional, and options on the command line win over this file.
+# Paths are relative to this file.
+
+# Start from a Google font, which is downloaded the first time:
+google = "Courier Prime"
+# style = "Bold Italic" # for Google fonts and variable fonts (default: Regular)
+# google_commit = "main" # use the latest fonts, not the version Distress was tested with
+# Or start from a file, in place of google:
+# font = "fonts/Courier_Prime/CourierPrime-Regular.ttf"
+
+name = "Courier Distressed" # family name of the new font
+style_name = "Rough"
+prefix = false          # true = "Distress Courier Prime"; check the licence before sharing
+out = "."                   # output folder relative to this file.
+preview_file = "rough.webp"
+
+# What to include: "all", or the characters themselves, such as "ABC123"
+glyphs = "all"
+# Or remove the glyphs line and use subsets: upper, lower, letters, digits,
+# punctuation, ascii, latin, greek, cyrillic
+# subsets = ["letters", "digits"]
+
+variants = 4            # versions of each glyph
+seed = 1                # change for a different random pattern
+
+effect = "rough"        # "rough" edges, or "worn" for uneven ink. Each has its own section below
+threshold = 0.75        # boldness, 0 to 1
+
+# How much the versions of a glyph differ.
+# 0 = only the random roughness, 1 = normal, 2 = twice as much
+variation = 1.0
+# The most a version can change when variation is 1:
+rotate = 1.2            # degrees
+shift_x = 8             # sideways, in 1/1000 em
+shift_y = 12            # up and down, in 1/1000 em
+weight = 0.05           # added to or taken from threshold
+
+# jobs = 8              # parallel processes (default: one per CPU core)
+keep_images = false     # save the image of every version
+
+# Sections must come last. Only the one for the chosen effect is used.
+[rough]
+spread = 60             # roughness, 0 to 60
+blur = 3.5              # smoothing, 0 to 40
+

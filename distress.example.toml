@@ -12,8 +12,12 @@ google = "Courier Prime"
 # font = "fonts/Courier_Prime/CourierPrime-Regular.ttf"
 
 name = "Distress"       # family name of the new font
+# style_name = "Rough"  # make this font a style of the family above, listed beside its other styles
 prefix = false          # true = "Distress Courier Prime"; check the licence before sharing
 # out = "out"           # output folder
+format = "both"         # font files to write: "ttf", "woff2" or "both"
+full_sample = false     # true = show every glyph in the sample image, not just the first three lines
+# preview_file = "preview/preview.png" # image for --preview and --watch, inside the output folder unless absolute
 
 # What to include: "all", or the characters themselves, such as "ABC123"
 glyphs = "all"
@@ -24,7 +28,7 @@ glyphs = "all"
 variants = 4            # versions of each glyph
 seed = 1                # change for a different random pattern
 
-effect = "worn"         # "worn" for uneven ink, or "rough" edges, which needs GEGL. Each has its own section below
+effect = "rough"        # "rough" edges, "worn" for uneven ink, or "halftone" dots. Each has its own section below
 threshold = 0.73        # boldness, 0 to 1
 
 # How much the versions of a glyph differ.
@@ -43,6 +47,14 @@ keep_images = false     # save the image of every version
 [rough]
 spread = 35             # roughness, 0 to 60
 blur = 3.5              # smoothing, 0 to 40
+
+[halftone]
+cell = 11               # distance between dots, 8 to 60
+angle = 45              # angle of the rows of dots, 0 to 90
+tone = 0.9              # darkness, and so the size of the dots, 0.5 to 1.5
+spill = 8               # how far the dots spread past the edge of a letter, 0 to 15
+fade = 0.4              # how much of the ink fades away, 0 to 1
+fade_size = 110         # size of the faded areas, 20 to 300
 
 [worn]
 bleed = 9               # how far the edge can swell and shrink, 0 to 20

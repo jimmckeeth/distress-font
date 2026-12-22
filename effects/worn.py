@@ -2,6 +2,8 @@
 import numpy as np
 from PIL import Image
 
+from .shared import scipy_problem, smooth_noise
+
 SETTINGS = {
     "bleed": (9.0, "how far the ink's edge can swell and shrink, in pixels at 625 pixels per em", 0, 20),
     "uneven": (0.3, "how much the inking varies across a letter", 0, 1),
@@ -14,24 +16,7 @@ INK_LIMITS = (0.35, 1.6)
 
 
 def prepare():
-    try:
-        import scipy.ndimage  # noqa: F401  (loaded here because it is slow, and only this effect needs it)
-    except ImportError:
-        return "The worn effect needs SciPy: .venv/bin/pip install -r requirements.txt"
-    return None
-
-
-def smooth_noise(rng, shape, size):
-    """Random hills and valleys about `size` pixels across, mostly from -1 to 1."""
-    from scipy import ndimage
-    # Made small and enlarged, because blurring by a large amount is slow.
-    step = max(1, size / 6)
-    small = rng.standard_normal([int(n / step) + 8 for n in shape], dtype=np.float32)
-    small = ndimage.gaussian_filter(small, size / step / 3)
-    small /= small.std() * 1.6
-    if step == 1:
-        return small[:shape[0], :shape[1]]
-    return ndimage.affine_transform(small, [1 / step] * 2, offset=2, output_shape=shape, order=1)
+    return scipy_problem("worn")
 
 
 def flecks(rng, shape, size, patches):
