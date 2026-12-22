@@ -24,7 +24,7 @@ glyphs = "all"
 variants = 4            # versions of each glyph
 seed = 1                # change for a different random pattern
 
-effect = "rough"        # "rough" edges, or "worn" for uneven ink. Each has its own section below
+effect = "worn"         # "worn" for uneven ink, or "rough" edges, which needs GEGL. Each has its own section below
 threshold = 0.73        # boldness, 0 to 1
 
 # How much the versions of a glyph differ.

@@ -65,7 +65,7 @@ SETTINGS = {
     "glyphs": ("all", "the characters to include, such as ABC123, or 'all'"),
     "variants": (4, "versions of each glyph"),
     "seed": (1, "change this for a different random pattern"),
-    "effect": ("rough", f"the kind of distress: {' or '.join(EFFECTS)}"),
+    "effect": ("worn", f"the kind of distress: {' or '.join(EFFECTS)}"),
     "threshold": (0.73, "boldness, from 0 to 1"),
     "variation": (1.0, "how much the versions differ: multiplies the four settings below; "
                        "0 leaves only the random roughness"),
